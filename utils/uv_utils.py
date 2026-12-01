@@ -7,7 +7,8 @@ UV 操作工具函数
 """
 
 import bpy
-from mathutils import Vector
+import bmesh
+from mathutils import Matrix, Vector
 
 
 def rename_uv_layers(
@@ -148,39 +149,124 @@ def uv_unwrap(target_objects, method: str = "ANGLE_BASED", margin: float = 0.005
 
 def uv_average_scale(target_objects, uv_layer_name: str = "UVMap"):
     """
-    UV 平均缩放
+    UV 平均缩放（按单个 Mesh 隔离处理，跳过空网格与缺少目标 UV 层的对象）
 
     Args:
         target_objects: 目标对象列表
         uv_layer_name: UV 层名称
     """
     original_active = bpy.context.active_object
-    
-    for obj in target_objects:
-        if obj.type == 'MESH':
-            bpy.context.view_layer.objects.active = obj
-            
-            # 确保有指定的 UV 层
+    original_selected = list(bpy.context.selected_objects)
+
+    try:
+        for obj in target_objects:
+            if obj is None or obj.type != "MESH" or obj.data is None:
+                continue
+            if len(obj.data.polygons) == 0:
+                continue
             if uv_layer_name not in obj.data.uv_layers:
                 continue
-                
+
+            bpy.ops.object.select_all(action="DESELECT")
+            obj.select_set(True)
+            bpy.context.view_layer.objects.active = obj
             obj.data.uv_layers[uv_layer_name].active = True
-            
-            # 进入编辑模式
-            bpy.ops.object.mode_set(mode='EDIT')
-            bpy.ops.mesh.select_all(action='SELECT')
-            
-            # 执行平均缩放
-            bpy.ops.uv.average_islands_scale()
-            
-            # 返回对象模式
-            bpy.ops.object.mode_set(mode='OBJECT')
-    
-    if original_active:
-        bpy.context.view_layer.objects.active = original_active
+
+            if not bpy.ops.object.mode_set.poll():
+                continue
+
+            bpy.ops.object.mode_set(mode="EDIT")
+            try:
+                bpy.ops.mesh.select_all(action="SELECT")
+                if bpy.ops.uv.average_islands_scale.poll():
+                    bpy.ops.uv.average_islands_scale()
+            finally:
+                if bpy.context.active_object and bpy.context.active_object.mode != "OBJECT":
+                    bpy.ops.object.mode_set(mode="OBJECT")
+    finally:
+        bpy.ops.object.select_all(action="DESELECT")
+        for obj in original_selected:
+            if obj.name in bpy.data.objects:
+                obj.select_set(True)
+        if original_active and original_active.name in bpy.data.objects:
+            bpy.context.view_layer.objects.active = original_active
 
 
-def culculate_td_areas(mesh, texture_size_x: int, texture_size_y: int):
+def _calculate_td_metrics(
+    mesh,
+    texture_size_x: int,
+    texture_size_y: int,
+    uv_layer_name: str | None = None,
+    apply_world_scale: bool = True,
+) -> tuple[list[float], float, float]:
+    """
+    计算 Mesh 的逐面 Texel Density 列表、总 UV 像素面积和总 3D 表面积
+
+    Args:
+        mesh: 目标 Mesh Object
+        texture_size_x: 贴图宽度（px）
+        texture_size_y: 贴图高度（px）
+        uv_layer_name: 指定 UV 层名称；为 None 时使用当前激活 UV 层
+        apply_world_scale: 是否将 Object 的 world 缩放与旋转矩阵应用到临时 BMesh
+
+    Returns:
+        (per_face_tds, total_uv_area_pixels, total_face_area_3d)
+    """
+    td_areas: list[float] = []
+    total_uv_area_pixels = 0.0
+    total_face_area_3d = 0.0
+
+    if mesh is None or mesh.type != "MESH" or mesh.data is None or len(mesh.data.polygons) == 0:
+        return td_areas, total_uv_area_pixels, total_face_area_3d
+
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh.data)
+        if apply_world_scale:
+            # 仅取 3x3 线性部分（保留 obj.scale 与父级缩放/旋转，避免大世界坐标平移损失精度）
+            world_linear_matrix = mesh.matrix_world.to_3x3().to_4x4()
+            bm.transform(world_linear_matrix)
+
+        uv_layer = (
+            bm.loops.layers.uv.get(uv_layer_name)
+            if uv_layer_name
+            else bm.loops.layers.uv.active
+        )
+        if uv_layer is None:
+            return td_areas, total_uv_area_pixels, total_face_area_3d
+
+        pixel_scale = float(texture_size_x) * float(texture_size_y)
+        for face in bm.faces:
+            face_area_3d = face.calc_area()
+            if face_area_3d <= 0.0:
+                continue
+
+            uvs = [loop[uv_layer].uv for loop in face.loops]
+            uv_area = 0.0
+            loop_count = len(uvs)
+            for i in range(loop_count):
+                j = (i + 1) % loop_count
+                uv_area += uvs[i].x * uvs[j].y
+                uv_area -= uvs[j].x * uvs[i].y
+            uv_area = abs(uv_area) / 2.0
+
+            uv_area_pixels = uv_area * pixel_scale
+            total_uv_area_pixels += uv_area_pixels
+            total_face_area_3d += face_area_3d
+            td_areas.append((uv_area_pixels / face_area_3d) ** 0.5)
+    finally:
+        bm.free()
+
+    return td_areas, total_uv_area_pixels, total_face_area_3d
+
+
+def culculate_td_areas(
+    mesh,
+    texture_size_x: int,
+    texture_size_y: int,
+    uv_layer_name: str | None = None,
+    apply_world_scale: bool = True,
+):
     """
     计算 TD 每个面的大小，输出列表
 
@@ -188,66 +274,56 @@ def culculate_td_areas(mesh, texture_size_x: int, texture_size_y: int):
         mesh: 目标 mesh 对象
         texture_size_x: 贴图宽度
         texture_size_y: 贴图高度
+        uv_layer_name: 指定 UV 层名称；为 None 时使用激活 UV 层
+        apply_world_scale: 是否计入 Object 的 world 缩放
 
     Returns:
         TD 面积列表
     """
-    import bmesh
-    
-    td_areas = []
-    bm = bmesh.new()
-    bm.from_mesh(mesh.data)
-    
-    uv_layer = bm.loops.layers.uv.active
-    if uv_layer is None:
-        bm.free()
-        return td_areas
-    
-    for face in bm.faces:
-        # 计算 3D 面积
-        face_area_3d = face.calc_area()
-        
-        # 计算 UV 面积
-        uvs = [loop[uv_layer].uv for loop in face.loops]
-        uv_area = 0.0
-        for i in range(len(uvs)):
-            j = (i + 1) % len(uvs)
-            uv_area += uvs[i].x * uvs[j].y
-            uv_area -= uvs[j].x * uvs[i].y
-        uv_area = abs(uv_area) / 2.0
-        
-        # 转换为像素面积
-        uv_area_pixels = uv_area * texture_size_x * texture_size_y
-        
-        if face_area_3d > 0:
-            td = (uv_area_pixels / face_area_3d) ** 0.5
-            td_areas.append(td)
-    
-    bm.free()
+    td_areas, _, _ = _calculate_td_metrics(
+        mesh,
+        int(texture_size_x),
+        int(texture_size_y),
+        uv_layer_name=uv_layer_name,
+        apply_world_scale=apply_world_scale,
+    )
     return td_areas
 
 
-def get_texel_density(target_object, texture_size_x: int = 1024, texture_size_y: int = 1024):
+def get_texel_density(
+    target_object,
+    texture_size_x: int = 1024,
+    texture_size_y: int = 1024,
+    uv_layer_name: str | None = None,
+    apply_world_scale: bool = True,
+):
     """
-    获取 UV 的 Texel Density
+    获取 UV 的 Texel Density（按表面积加权计算整体 TD）
 
     Args:
         target_object: 目标对象
         texture_size_x: 贴图宽度
         texture_size_y: 贴图高度
+        uv_layer_name: 指定 UV 层名称；为 None 时使用激活 UV 层
+        apply_world_scale: 是否计入 Object 的 world 缩放
 
     Returns:
-        平均 Texel Density
+        整体 Texel Density（px/BU），若无有效 Mesh 或 3D 表面积为 0 则返回 None
     """
-    if target_object.type != 'MESH':
+    if target_object is None or target_object.type != "MESH":
         return None
-    
-    td_areas = culculate_td_areas(target_object, texture_size_x, texture_size_y)
-    
-    if not td_areas:
+
+    _, total_uv_area_pixels, total_face_area_3d = _calculate_td_metrics(
+        target_object,
+        int(texture_size_x),
+        int(texture_size_y),
+        uv_layer_name=uv_layer_name,
+        apply_world_scale=apply_world_scale,
+    )
+    if total_face_area_3d <= 0.0:
         return None
-    
-    return sum(td_areas) / len(td_areas)
+
+    return (total_uv_area_pixels / total_face_area_3d) ** 0.5
 
 
 class UV:

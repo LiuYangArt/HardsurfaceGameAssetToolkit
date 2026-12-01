@@ -562,10 +562,22 @@ class HST_OT_SetTexelDensity(bpy.types.Operator):
     bl_description = "设置选中模型的BaseUV的Texel Density\
         选中模型后运行，可以设置模型的Texel Density\
         贴图大小和TD使用默认值即可，通常不需要设置"
+    bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         parameters = context.scene.hst_params
-        texel_density = parameters.texture_density * 0.01
+        unit_scale = context.scene.unit_settings.scale_length
+        if unit_scale <= 0.0:
+            self.report(
+                {"ERROR"},
+                f"Invalid scene unit scale_length: {unit_scale}",
+            )
+            return {"CANCELLED"}
+
+        # 面板 TD 以 px/m 为单位；bmesh.calc_area() 按 Blender Unit 计算，1 BU = scale_length m
+        target_td_px_per_m = parameters.texture_density
+        texel_density = target_td_px_per_m * unit_scale
+
         selected_objects = bpy.context.selected_objects
         selected_meshes = filter_type(selected_objects, "MESH")
         if not selected_meshes:
@@ -575,29 +587,75 @@ class HST_OT_SetTexelDensity(bpy.types.Operator):
                 + "没有选中Mesh物体，请选中Mesh物体后重试",
             )
             return {"CANCELLED"}
-        texture_size_x = parameters.texture_size
-        texture_size_y = parameters.texture_size
+
+        texture_size = int(parameters.texture_size)
+        texture_size_x = texture_size
+        texture_size_y = texture_size
 
         store_mode = prep_select_mode()
+        try:
+            for mesh in selected_meshes:
+                uv_layer = check_uv_layer(mesh, UV_BASE)
+                if uv_layer is None:
+                    self.report(
+                        {"ERROR"},
+                        "Selected mesh has no UV layer named 'UV0_Base', setup uv layer first\n"
+                        + "选中的模型没有名为'UV0_Base'的UV，请先正确设置UV",
+                    )
+                    return {"CANCELLED"}
 
-        for mesh in selected_meshes:
-            uv_layer = check_uv_layer(mesh, UV_BASE)
-            if uv_layer is None:
-                self.report(
-                    {"ERROR"},
-                    "Selected mesh has no UV layer named 'UV0_Base', setup uv layer first\n"
-                    + "选中的模型没有名为'UV0_Base'的UV，请先正确设置UV",
+            uv_average_scale(selected_meshes, uv_layer_name=UV_BASE)
+
+            updated_count = 0
+            skipped_meshes = []
+            processed_mesh_data = set()
+
+            for mesh in selected_meshes:
+                if mesh.data is None or mesh.data in processed_mesh_data:
+                    continue
+                if len(mesh.data.polygons) == 0:
+                    skipped_meshes.append(f"{mesh.name} (empty mesh)")
+                    continue
+
+                uv_layer = check_uv_layer(mesh, UV_BASE)
+                old_td = get_texel_density(
+                    mesh,
+                    texture_size_x,
+                    texture_size_y,
+                    uv_layer_name=UV_BASE,
                 )
-                return {"CANCELLED"}
+                if old_td is None or old_td <= 1e-6:
+                    skipped_meshes.append(f"{mesh.name} (zero UV/3D area)")
+                    continue
 
-        uv_average_scale(selected_objects, uv_layer_name=UV_BASE)
+                scale_factor = texel_density / old_td
+                scale_uv(mesh, uv_layer, (scale_factor, scale_factor), (0.5, 0.5))
+                processed_mesh_data.add(mesh.data)
+                updated_count += 1
+        finally:
+            restore_select_mode(store_mode)
 
-        for mesh in selected_meshes:
-            uv_layer = check_uv_layer(mesh, UV_BASE)
-            old_td = get_texel_density(mesh, texture_size_x, texture_size_y)
-            scale_factor = texel_density / old_td
-            scale_uv(mesh, uv_layer, (scale_factor, scale_factor), (0.5, 0.5))
+        if updated_count == 0:
+            skipped_desc = ", ".join(skipped_meshes)
+            self.report(
+                {"WARNING"},
+                "No valid mesh faces or UV area to set Texel Density; skipped: "
+                + skipped_desc
+                + "\n没有可用的有效面或非零 UV 面积，已跳过: "
+                + skipped_desc,
+            )
+            return {"CANCELLED"}
 
-        restore_select_mode(store_mode)
-        self.report({"INFO"}, "Texel Density set to " + str(texel_density))
+        if skipped_meshes:
+            skipped_desc = ", ".join(skipped_meshes)
+            self.report(
+                {"WARNING"},
+                f"Texel Density set to {target_td_px_per_m} px/m ({texel_density:.4g} px/BU) "
+                f"for {updated_count} mesh(es); skipped: {skipped_desc}",
+            )
+        else:
+            self.report(
+                {"INFO"},
+                f"Texel Density set to {target_td_px_per_m} px/m ({texel_density:.4g} px/BU)",
+            )
         return {"FINISHED"}

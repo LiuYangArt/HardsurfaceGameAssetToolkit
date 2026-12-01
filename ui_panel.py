@@ -282,6 +282,16 @@ class HST_PT_MainPanel(bpy.types.Panel):
         bevel_setting_row.prop(parameters, "set_bevel_width", text="Width")
         bevel_setting_row.prop(parameters, "set_bevel_segments", text="Segments")
 
+        cad_bevel_row = box_column.row(align=True)
+        cad_bevel_row.operator("hst.mark_cad_bevel_faces", text="Mark CAD Bevel", icon="FACESEL")
+        cad_bevel_row.operator("hst.clear_cad_bevel_faces", text="", icon="X")
+
+        cad_bevel_sub = box_column.row(align=True)
+        cad_bevel_sub.operator("hst.expand_plasticity_face_id", text="Expand ID", icon="SELECT_EXTEND")
+        cad_bevel_sub.operator("hst.select_cad_bevel_faces", text="Select", icon="RESTRICT_SELECT_OFF")
+        cad_bevel_sub.operator("hst.preselect_plasticity_fillets", text="Auto", icon="MOD_SMOOTH")
+        cad_bevel_sub.operator("hst.restore_cad_bevel_from_bridge", text="", icon="FILE_REFRESH")
+
         box_column.separator()
         box_column.label(text="Vertex Color Bake")
         box_column.operator(

@@ -10,6 +10,7 @@ import bpy
 from ..const import *
 from ..functions.hst_functions import *
 from ..functions.common_functions import *
+from ..utils.cad_bevel_mask_utils import ensure_cad_bevel_restored_if_missing
 
 
 def prep_wearmask_objects(selected_objects):
@@ -37,6 +38,7 @@ def prep_wearmask_objects(selected_objects):
     set_visibility(proxy_collection, True)
     for mesh in selected_meshes:
         Transform.apply(mesh, location=True, rotation=True, scale=True)
+        ensure_cad_bevel_restored_if_missing(mesh)
         cleanup_color_attributes(mesh)
         add_vertexcolor_attribute(mesh, WEARMASK_ATTR)
         mark_convex_edges(mesh)

@@ -28,9 +28,11 @@
 - 正式入口的所有结构化几何异常统一降级为可见 Mesh，不因新增保护检查再次撤销结果
 - Blender 5.2 Geometry Nodes modifier 输入与工具状态的新 API 兼容、保存并重新打开回归；5.1 旧 API 继续保留兼容覆盖
 - decal project smoke test
+- Set BaseUV TexelDensity 的 EnumProperty 整型转换、`scale_length`（`1.0` / `0.01`）、非 1.0 `obj.scale`、FBX 导出尺寸/密度与空网格/零 UV 面积回归
 - quickweight smoke test
 - AO bake operator headless smoke test
 - wearmask AO proxy 拓扑回归（确保 proxy 捕获 bevel 后几何，并被 Data Transfer 正确引用）
+- Plasticity Bridge CAD Bevel Mask 标记（2~3 段柔化过渡与 1 段硬切回退、连通岛凹凸判定、混合 `HSTBevel` 全链路与旧模型向后兼容、Ngon 部分覆盖 `groups`/`face_ids` 解码、按 Plasticity `face_id` 一键扩选/自动扩选标记与 Refacet 后自动恢复）回归
 - asset origin / Active Object Bounds Origin / 父级 Collection 下连续创建独立 Origin / snap transform / reset to origin smoke test
 - prop / decal collection 标记 smoke test
 - Collection Unreal 命名及 Prop / Decal / Bake 可选联动回归

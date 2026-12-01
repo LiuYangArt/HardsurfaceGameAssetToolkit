@@ -860,6 +860,12 @@ def test_addon_registers(test_context: TestContext, result: TestCaseResult):
     )
     ensure(hasattr(bpy.ops.hst, "hst_addtransvertcolorproxy"), "Proxy operator missing")
     ensure(hasattr(bpy.ops.hst, "hst_bakeproxyvertcolrao"), "AO bake operator missing")
+    ensure(hasattr(bpy.ops.hst, "mark_cad_bevel_faces"), "Mark CAD Bevel operator missing")
+    ensure(hasattr(bpy.ops.hst, "clear_cad_bevel_faces"), "Clear CAD Bevel operator missing")
+    ensure(hasattr(bpy.ops.hst, "select_cad_bevel_faces"), "Select CAD Bevel operator missing")
+    ensure(hasattr(bpy.ops.hst, "expand_plasticity_face_id"), "Expand Plasticity Face ID operator missing")
+    ensure(hasattr(bpy.ops.hst, "preselect_plasticity_fillets"), "Preselect Plasticity Fillets operator missing")
+    ensure(hasattr(bpy.ops.hst, "restore_cad_bevel_from_bridge"), "Restore CAD Bevel from Bridge operator missing")
     result.add_detail(f"Blender version: {bpy.app.version_string}")
     result.add_detail(f"Registered hst operators: {len(operator_idnames)}")
 
@@ -1172,6 +1178,7 @@ def test_pick_swatch_object_mode_smoke(test_context: TestContext, result: TestCa
         uv_layer = obj.data.uv_layers.get(const.UV_SWATCH)
         ensure(uv_layer is not None, f"{obj.name} missing swatch UV")
         ensure(uv_layer.active, f"{obj.name} swatch UV is not active")
+        ensure(const.SWATCH_MATERIAL == "MI_HSProp_Swatch", f"Unexpected swatch material constant: {const.SWATCH_MATERIAL}")
         ensure(obj.data.materials and obj.data.materials[0].name == const.SWATCH_MATERIAL, f"{obj.name} missing swatch material")
         ensure(
             all(abs(loop.uv[0] - target_u) < 1e-6 and abs(loop.uv[1] - target_v) < 1e-6 for loop in uv_layer.data),
@@ -1250,6 +1257,183 @@ def test_pick_swatch_edit_mode_selected_faces_regression(test_context: TestConte
                 f"Face {polygon.index} has unexpected swatch UV {tuple(uv)}",
             )
     result.add_detail("Only the selected face moved to the picked cell")
+
+
+def _make_uv_panel(name: str, collection, size_bu: float, uv_span: float, obj_scale=(1.0, 1.0, 1.0), uv_name: str = "UV0_Base"):
+    mesh = bpy.data.meshes.new(f"{name}Mesh")
+    bm = bmesh.new()
+    v1 = bm.verts.new((0.0, 0.0, 0.0))
+    v2 = bm.verts.new((size_bu, 0.0, 0.0))
+    v3 = bm.verts.new((size_bu, size_bu, 0.0))
+    v4 = bm.verts.new((0.0, size_bu, 0.0))
+    face = bm.faces.new((v1, v2, v3, v4))
+    uv_layer = bm.loops.layers.uv.new(uv_name)
+    for loop, uv_coord in zip(
+        face.loops,
+        ((0.0, 0.0), (uv_span, 0.0), (uv_span, uv_span), (0.0, uv_span)),
+    ):
+        loop[uv_layer].uv = uv_coord
+    bm.to_mesh(mesh)
+    bm.free()
+
+    obj = bpy.data.objects.new(name, mesh)
+    obj.scale = obj_scale
+    ensure_object_in_collection(obj, collection)
+    return obj
+
+
+def _measure_uv_area(obj, uv_name: str) -> float:
+    uv_layer = obj.data.uv_layers.get(uv_name)
+    ensure(uv_layer is not None, f"{obj.name} missing UV layer {uv_name}")
+    total_uv_area = 0.0
+    for polygon in obj.data.polygons:
+        uvs = [uv_layer.data[loop_index].uv for loop_index in polygon.loop_indices]
+        area = 0.0
+        for i in range(len(uvs)):
+            j = (i + 1) % len(uvs)
+            area += uvs[i].x * uvs[j].y - uvs[j].x * uvs[i].y
+        total_uv_area += abs(area) / 2.0
+    return total_uv_area
+
+
+def test_set_base_uv_texel_density_unit_scale_and_fbx_regression(test_context: TestContext, result: TestCaseResult):
+    const = test_context.const
+    uv_utils = test_context.addon.utils.uv_utils
+    export_root = ARTIFACT_DIR / "exports" / "texel_density_fbx"
+    export_root.mkdir(parents=True, exist_ok=True)
+
+    scenarios = [
+        ("Scale1_CM", "METRIC", 1.0, "CENTIMETERS", 2.0, (1.0, 1.0, 1.0)),
+        ("Scale1_M", "METRIC", 1.0, "METERS", 2.0, (1.0, 1.0, 1.0)),
+        ("Scale001_CM", "METRIC", 0.01, "CENTIMETERS", 200.0, (1.0, 1.0, 1.0)),
+        ("Scale1_CM_ScaledObj", "METRIC", 1.0, "CENTIMETERS", 1.0, (2.0, 2.0, 1.0)),
+    ]
+
+    for label, system, scale_length, length_unit, size_bu, obj_scale in scenarios:
+        reset_scene()
+        scene = bpy.context.scene
+        scene.unit_settings.system = system
+        scene.unit_settings.scale_length = scale_length
+        scene.unit_settings.length_unit = length_unit
+
+        params = scene.hst_params
+        params.texture_density = 1024
+        params.texture_size = "2048"
+
+        collection = make_collection(f"TD_{label}")
+        panel = _make_uv_panel(
+            f"Panel_{label}",
+            collection,
+            size_bu=size_bu,
+            uv_span=0.25,
+            obj_scale=obj_scale,
+            uv_name=const.UV_BASE,
+        )
+        select_objects(panel, [panel])
+
+        op_result = bpy.ops.hst.setbaseuvtexeldensity()
+        ensure("FINISHED" in op_result, f"{label}: setbaseuvtexeldensity failed: {op_result}")
+
+        uv_area = _measure_uv_area(panel, const.UV_BASE)
+        ensure(
+            abs(uv_area - 1.0) < 1e-4,
+            f"{label}: expected UV area 1.0 for 2m x 2m @ 1024 px/m (2048px), got {uv_area}",
+        )
+        measured_td = uv_utils.get_texel_density(panel, 2048, 2048, uv_layer_name=const.UV_BASE)
+        expected_td_bu = 1024.0 * scale_length
+        ensure(
+            measured_td is not None and abs(measured_td - expected_td_bu) < 1e-3,
+            f"{label}: expected TD {expected_td_bu} px/BU, got {measured_td}",
+        )
+
+        # 验证导出 FBX 的实际物理尺寸与 UV 密度
+        case_export_dir = export_root / label
+        case_export_dir.mkdir(parents=True, exist_ok=True)
+        params.export_path = str(case_export_dir)
+        params.export_format = "FBX"
+        params.file_prefix = ""
+        params.export_collection_type = "ALL"
+
+        export_result = bpy.ops.hst.staticmeshexport()
+        ensure("FINISHED" in export_result, f"{label}: staticmeshexport failed: {export_result}")
+        fbx_path = case_export_dir / f"SM_{collection.name}.fbx"
+        ensure(fbx_path.exists() and fbx_path.stat().st_size > 0, f"{label}: missing FBX {fbx_path}")
+
+        reset_scene()
+        bpy.context.scene.unit_settings.system = "METRIC"
+        bpy.context.scene.unit_settings.scale_length = 1.0
+        bpy.context.scene.unit_settings.length_unit = "METERS"
+        bpy.ops.import_scene.fbx(filepath=str(fbx_path))
+        bpy.context.view_layer.update()
+        imported_meshes = [obj for obj in bpy.context.scene.objects if obj.type == "MESH"]
+        ensure(len(imported_meshes) == 1, f"{label}: expected 1 imported FBX mesh, got {len(imported_meshes)}")
+        imp = imported_meshes[0]
+        sorted_dims = sorted(round(d, 4) for d in imp.dimensions)
+        ensure(
+            abs(sorted_dims[0]) < 1e-3 and abs(sorted_dims[1] - 2.0) < 1e-3 and abs(sorted_dims[2] - 2.0) < 1e-3,
+            f"{label}: expected imported FBX dimensions 2m x 2m, got {tuple(imp.dimensions)}",
+        )
+        imp_td = uv_utils.get_texel_density(imp, 2048, 2048, uv_layer_name=const.UV_BASE)
+        ensure(
+            imp_td is not None and abs(imp_td - 1024.0) < 1e-2,
+            f"{label}: expected imported FBX TD 1024.0 px/m, got {imp_td}",
+        )
+
+    result.add_detail("Verified 1024 px/m @ 2048 across Unit Scale 1.0/0.01, obj.scale=(2,2,1), and FBX export")
+
+
+def test_set_base_uv_texel_density_empty_and_zero_uv_regression(test_context: TestContext, result: TestCaseResult):
+    const = test_context.const
+    uv_utils = test_context.addon.utils.uv_utils
+    collection = make_collection("TDEdgeCases")
+
+    bpy.context.scene.unit_settings.system = "METRIC"
+    bpy.context.scene.unit_settings.scale_length = 1.0
+    bpy.context.scene.unit_settings.length_unit = "CENTIMETERS"
+    bpy.context.scene.hst_params.texture_density = 1024
+    bpy.context.scene.hst_params.texture_size = "2048"
+
+    # 1) 仅选中 0 面空网格：不得触发 poll() 或除零异常
+    empty_mesh_data = bpy.data.meshes.new("EmptyTDMeshData")
+    empty_mesh_data.uv_layers.new(name=const.UV_BASE)
+    empty_obj = bpy.data.objects.new("EmptyTDObj", empty_mesh_data)
+    ensure_object_in_collection(empty_obj, collection)
+    select_objects(empty_obj, [empty_obj])
+    empty_res = bpy.ops.hst.setbaseuvtexeldensity()
+    ensure("CANCELLED" in empty_res, f"Empty mesh should cancel cleanly, got {empty_res}")
+
+    # 2) 仅选中 UV 面积为 0 的网格：不得除零且保留原 UV
+    zero_uv_obj = _make_uv_panel("ZeroUVObj", collection, size_bu=2.0, uv_span=0.0, uv_name=const.UV_BASE)
+    select_objects(zero_uv_obj, [zero_uv_obj])
+    zero_res = bpy.ops.hst.setbaseuvtexeldensity()
+    ensure("CANCELLED" in zero_res, f"Zero-UV mesh should cancel cleanly, got {zero_res}")
+    ensure(_measure_uv_area(zero_uv_obj, const.UV_BASE) == 0.0, "Zero-UV coordinates drifted unexpectedly")
+
+    # 3) 混合选中有效网格（含非目标激活 UV1_Swatch）与空网格/零 UV 网格：有效网格更新且不破坏 UV1_Swatch
+    valid_obj = _make_uv_panel("ValidUVObj", collection, size_bu=2.0, uv_span=0.5, uv_name=const.UV_BASE)
+    swatch_uv = valid_obj.data.uv_layers.new(name=const.UV_SWATCH)
+    for loop, uv_coord in zip(swatch_uv.data, ((0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9))):
+        loop.uv = uv_coord
+    swatch_uv.active = True
+    swatch_snapshot = [tuple(round(v, 6) for v in d.uv) for d in swatch_uv.data]
+
+    select_objects(valid_obj, [valid_obj, empty_obj, zero_uv_obj])
+    bpy.ops.object.mode_set(mode="EDIT")
+    mixed_res = bpy.ops.hst.setbaseuvtexeldensity()
+    ensure("FINISHED" in mixed_res, f"Mixed selection should finish for valid mesh, got {mixed_res}")
+    ensure(bpy.context.active_object == valid_obj and valid_obj.mode == "EDIT", "Edit mode was not restored")
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    ensure(
+        abs(_measure_uv_area(valid_obj, const.UV_BASE) - 1.0) < 1e-4,
+        f"Valid mesh UV0_Base area mismatch: {_measure_uv_area(valid_obj, const.UV_BASE)}",
+    )
+    measured_td = uv_utils.get_texel_density(valid_obj, 2048, 2048, uv_layer_name=const.UV_BASE)
+    ensure(measured_td is not None and abs(measured_td - 1024.0) < 1e-3, f"Valid mesh TD mismatch: {measured_td}")
+    swatch_after = [tuple(round(v, 6) for v in d.uv) for d in valid_obj.data.uv_layers[const.UV_SWATCH].data]
+    ensure(swatch_after == swatch_snapshot, f"UV1_Swatch was modified during multi-selection TD run: {swatch_after}")
+
+    result.add_detail("Empty mesh, zero-UV mesh, mixed selection, Edit Mode restore, and UV1_Swatch isolation passed")
 
 
 def test_quickweight_smoke(test_context: TestContext, result: TestCaseResult):
@@ -14576,6 +14760,741 @@ def test_feature_chamfer_batched_adapter_smoke(
     )
 
 
+def _make_cylinder_top_fillet_mesh(name: str, collection, segments: int, vertices: int = 16):
+    """创建顶盖边缘带指定段数外凸圆角的圆柱测试 Mesh。
+
+    Args:
+        name: 新建对象名称。
+        collection: 目标 Collection。
+        segments: 顶盖圆角段数（1 为单段倒角，>=2 为多段圆角）。
+        vertices: 圆柱圆周顶点数。
+
+    Returns:
+        tuple[bpy.types.Object, set[int]]: 创建的对象与圆角 Face 索引集合。
+    """
+    bpy.ops.mesh.primitive_cylinder_add(vertices=vertices, radius=1.0, depth=2.0)
+    obj = bpy.context.active_object
+    obj.name = name
+    ensure_object_in_collection(obj, collection)
+
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    top_edges = [edge for edge in bm.edges if all(vert.co.z > 0.5 for vert in edge.verts)]
+    bevel_ret = bmesh.ops.bevel(
+        bm,
+        geom=top_edges,
+        offset=0.16,
+        segments=segments,
+        affect="EDGES",
+        profile=0.5,
+    )
+    bevel_faces = set(bevel_ret["faces"])
+    bm.faces.ensure_lookup_table()
+    bevel_indices = {face.index for face in bevel_faces}
+    bm.to_mesh(obj.data)
+    bm.free()
+    obj.data.update()
+    return obj, bevel_indices
+
+
+def _make_l_block_with_concave_and_convex_fillet(name: str, collection, segments: int = 3):
+    """创建同时包含内凹拐角圆角与外凸棱边圆角的 L 型封闭实体 Mesh。
+
+    Args:
+        name: 新建对象名称。
+        collection: 目标 Collection。
+        segments: 圆角段数。
+
+    Returns:
+        tuple[bpy.types.Object, set[int], set[int]]: 对象、内凹圆角面索引、外凸圆角面索引。
+    """
+    profile_xz = [
+        (0.0, 0.0),
+        (2.0, 0.0),
+        (2.0, 0.4),
+        (0.4, 0.4),
+        (0.4, 2.0),
+        (0.0, 2.0),
+    ]
+    y_steps = [0.0, 0.5, 1.0, 1.5, 2.0]
+    verts = []
+    for y_val in y_steps:
+        for x_val, z_val in profile_xz:
+            verts.append((x_val, y_val, z_val))
+
+    ring_len = len(profile_xz)
+    faces = []
+    # Front cap (y=0) and back cap (y=2)
+    faces.append(tuple(range(ring_len)))
+    last_offset = (len(y_steps) - 1) * ring_len
+    faces.append(tuple(reversed(range(last_offset, last_offset + ring_len))))
+    # Side quads along Y
+    for step_idx in range(len(y_steps) - 1):
+        off0 = step_idx * ring_len
+        off1 = (step_idx + 1) * ring_len
+        for i in range(ring_len):
+            j = (i + 1) % ring_len
+            faces.append((off0 + i, off1 + i, off1 + j, off0 + j))
+
+    mesh_data = bpy.data.meshes.new(name)
+    mesh_data.from_pydata(verts, [], faces)
+    mesh_data.update()
+    obj = bpy.data.objects.new(name, mesh_data)
+    collection.objects.link(obj)
+
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+
+    # Concave inner corner edges along (x=0.4, z=0.4)
+    concave_edges = [
+        edge
+        for edge in bm.edges
+        if all(abs(v.co.x - 0.4) < 1e-4 and abs(v.co.z - 0.4) < 1e-4 for v in edge.verts)
+    ]
+    concave_ret = bmesh.ops.bevel(
+        bm,
+        geom=concave_edges,
+        offset=0.1,
+        segments=segments,
+        affect="EDGES",
+        profile=0.5,
+    )
+    concave_face_objs = set(concave_ret["faces"])
+
+    # Convex outer corner edges along (x=2.0, z=0.4)
+    convex_edges = [
+        edge
+        for edge in bm.edges
+        if all(abs(v.co.x - 2.0) < 1e-4 and abs(v.co.z - 0.4) < 1e-4 for v in edge.verts)
+    ]
+    convex_ret = bmesh.ops.bevel(
+        bm,
+        geom=convex_edges,
+        offset=0.1,
+        segments=segments,
+        affect="EDGES",
+        profile=0.5,
+    )
+    convex_face_objs = set(convex_ret["faces"])
+
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.faces.ensure_lookup_table()
+    concave_indices = {face.index for face in concave_face_objs if face.is_valid}
+    convex_indices = {face.index for face in convex_face_objs if face.is_valid}
+    bm.to_mesh(obj.data)
+    bm.free()
+    obj.data.update()
+    return obj, concave_indices, convex_indices
+
+
+def _select_mesh_faces_in_edit_mode(obj, face_indices):
+    """在 Edit Mode 下选中指定对象的 Face 索引集合。
+
+    Args:
+        obj: 目标 Mesh Object。
+        face_indices: 需要选中的 Face index 集合。
+    """
+    if bpy.context.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    select_objects(obj, [obj])
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.context.tool_settings.mesh_select_mode = (False, False, True)
+    bm = bmesh.from_edit_mesh(obj.data)
+    bm.faces.ensure_lookup_table()
+    for vert in bm.verts:
+        vert.select = False
+    for edge in bm.edges:
+        edge.select = False
+    for face in bm.faces:
+        face.select = face.index in face_indices
+    bm.select_flush_mode()
+    bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+
+
+def _evaluate_wearmask_g_snapshot(obj, const):
+    """求值目标对象并返回每个 Polygon 的 00_WearMask G 通道与辅助属性快照。
+
+    Args:
+        obj: 目标 Mesh Object。
+        const: HST const 模块。
+
+    Returns:
+        list[dict]: 每个 Polygon 的索引、corner G 值列表及 CADBevelMask / faceweight 值。
+    """
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    eval_obj = obj.evaluated_get(depsgraph)
+    eval_mesh = eval_obj.to_mesh()
+    try:
+        wm = eval_mesh.color_attributes.get(const.WEARMASK_ATTR)
+        ensure(wm is not None, f"Evaluated mesh missing {const.WEARMASK_ATTR}")
+        mask_attr = eval_mesh.attributes.get(const.CAD_BEVEL_MASK_ATTR)
+        fw_attr = eval_mesh.attributes.get("__mod_weightednormals_faceweight")
+
+        snapshot = []
+        for poly in eval_mesh.polygons:
+            corner_gs = [
+                float(wm.data[loop_idx].color[1])
+                for loop_idx in range(poly.loop_start, poly.loop_start + poly.loop_total)
+            ]
+            snapshot.append(
+                {
+                    "poly_index": poly.index,
+                    "center_z": float(poly.center.z),
+                    "corner_gs": corner_gs,
+                    "cad_mask": float(mask_attr.data[poly.index].value) if mask_attr else 0.0,
+                    "face_weight": int(fw_attr.data[poly.index].value) if fw_attr else 1,
+                }
+            )
+        return snapshot
+    finally:
+        eval_obj.to_mesh_clear()
+
+
+def _write_bridge_loop_groups(mesh_data, poly_to_face_id: dict):
+    """按 Plasticity Bridge loop 游程编码格式写入 mesh['groups'] 与 mesh['face_ids']。
+
+    Args:
+        mesh_data: 目标 bpy.types.Mesh。
+        poly_to_face_id: Polygon index 到 Plasticity face_id 的映射。
+    """
+    loop_count = len(mesh_data.loops)
+    loop_face_ids = [-1] * loop_count
+    for poly in mesh_data.polygons:
+        face_id = int(poly_to_face_id.get(poly.index, -1))
+        for loop_idx in range(poly.loop_start, poly.loop_start + poly.loop_total):
+            loop_face_ids[loop_idx] = face_id
+
+    groups_out = []
+    face_ids_out = []
+    current_id = None
+    start = 0
+    count = 0
+    for loop_idx, face_id in enumerate(loop_face_ids):
+        if face_id < 0:
+            if current_id is not None:
+                groups_out.extend([start, count])
+                face_ids_out.append(current_id)
+                current_id = None
+                count = 0
+            continue
+        if current_id is None:
+            current_id = face_id
+            start = loop_idx
+            count = 1
+        elif face_id == current_id:
+            count += 1
+        else:
+            groups_out.extend([start, count])
+            face_ids_out.append(current_id)
+            current_id = face_id
+            start = loop_idx
+            count = 1
+    if current_id is not None:
+        groups_out.extend([start, count])
+        face_ids_out.append(current_id)
+
+    mesh_data["groups"] = groups_out
+    mesh_data["face_ids"] = face_ids_out
+
+
+def test_cad_bevel_mask_soft_and_hard_fallback_regression(
+    test_context: TestContext, result: TestCaseResult
+):
+    const = test_context.const
+    hst_funcs = test_context.addon.functions.hst_functions
+    common_funcs = test_context.addon.functions.common_functions
+    collection = make_collection("CADBevelSoftHardCase")
+
+    common_funcs.import_node_group(const.PRESET_FILE_PATH, const.WEARMASK_NODE)
+
+    # 1. 3-segment convex cylinder fillet -> soft falloff, zero bleed onto main faces
+    cyl_soft, soft_bevel_indices = _make_cylinder_top_fillet_mesh(
+        "CylSoft3Seg", collection, segments=3
+    )
+    _select_mesh_faces_in_edit_mode(cyl_soft, soft_bevel_indices)
+    mark_res = bpy.ops.hst.mark_cad_bevel_faces(mode="AUTO", weight=1.0)
+    ensure("FINISHED" in mark_res, f"Mark CAD Bevel failed on 3-seg fillet: {mark_res}")
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    mask_attr = cyl_soft.data.attributes.get(const.CAD_BEVEL_MASK_ATTR)
+    sign_attr = cyl_soft.data.attributes.get(const.CAD_BEVEL_SIGN_ATTR)
+    ensure(mask_attr is not None and sign_attr is not None, "CAD bevel attributes missing after mark")
+    for idx in soft_bevel_indices:
+        ensure(abs(mask_attr.data[idx].value - 1.0) < 1e-4, f"Expected mask=1.0 on convex face {idx}")
+        ensure(sign_attr.data[idx].value == 1, f"Expected sign=+1 on convex face {idx}")
+
+    hst_funcs.add_gn_wearmask_modifier(cyl_soft)
+    snap_soft = _evaluate_wearmask_g_snapshot(cyl_soft, const)
+    bevel_soft_faces = [item for item in snap_soft if item["cad_mask"] > 0.5]
+    main_soft_faces = [item for item in snap_soft if item["cad_mask"] <= 0.5]
+    ensure(len(bevel_soft_faces) == len(soft_bevel_indices), "Unexpected bevel face count in 3-seg eval")
+
+    has_gradient_face = any(
+        min(item["corner_gs"]) < 0.01 and max(item["corner_gs"]) > 0.99
+        for item in bevel_soft_faces
+    )
+    has_inner_full_face = any(
+        min(item["corner_gs"]) > 0.99 for item in bevel_soft_faces
+    )
+    main_soft_max_g = max(max(item["corner_gs"]) for item in main_soft_faces)
+    ensure(has_gradient_face, "3-seg convex fillet did not produce soft boundary falloff (0.0 -> 1.0)")
+    ensure(has_inner_full_face, "3-seg convex fillet missing full-1.0 inner band")
+    ensure(main_soft_max_g < 1e-3, f"3-seg fillet bled onto main faces: max G={main_soft_max_g}")
+
+    # 2. 1-segment convex chamfer -> automatic CORNER hard-cut fallback, zero bleed
+    cyl_hard, hard_bevel_indices = _make_cylinder_top_fillet_mesh(
+        "CylHard1Seg", collection, segments=1
+    )
+    _select_mesh_faces_in_edit_mode(cyl_hard, hard_bevel_indices)
+    mark_res = bpy.ops.hst.mark_cad_bevel_faces(mode="AUTO", weight=1.0)
+    ensure("FINISHED" in mark_res, f"Mark CAD Bevel failed on 1-seg chamfer: {mark_res}")
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    hst_funcs.add_gn_wearmask_modifier(cyl_hard)
+    snap_hard = _evaluate_wearmask_g_snapshot(cyl_hard, const)
+    bevel_hard_faces = [item for item in snap_hard if item["cad_mask"] > 0.5]
+    main_hard_faces = [item for item in snap_hard if item["cad_mask"] <= 0.5]
+    ensure(len(bevel_hard_faces) == len(hard_bevel_indices), "Unexpected bevel face count in 1-seg eval")
+    ensure(
+        all(min(item["corner_gs"]) > 0.99 for item in bevel_hard_faces),
+        "1-seg chamfer did not fall back to full 1.0 hard cut",
+    )
+    main_hard_max_g = max(max(item["corner_gs"]) for item in main_hard_faces)
+    ensure(main_hard_max_g < 1e-3, f"1-seg chamfer bled onto main faces: max G={main_hard_max_g}")
+
+    # 3. Select / Force Concave / Edit Clear / Object Clear
+    select_objects(cyl_hard, [cyl_hard])
+    sel_res = bpy.ops.hst.select_cad_bevel_faces(select_filter="CONVEX")
+    ensure("FINISHED" in sel_res, "Select CAD Bevel (CONVEX) failed")
+    bm = bmesh.from_edit_mesh(cyl_hard.data)
+    selected_after = {f.index for f in bm.faces if f.select}
+    ensure(selected_after == hard_bevel_indices, "Select CAD Bevel did not match marked convex faces")
+
+    override_res = bpy.ops.hst.mark_cad_bevel_faces(mode="FORCE_CONCAVE")
+    ensure("FINISHED" in override_res, "Force Concave override failed")
+    bpy.ops.hst.select_cad_bevel_faces(select_filter="CONCAVE")
+    bm = bmesh.from_edit_mesh(cyl_hard.data)
+    selected_concave = {f.index for f in bm.faces if f.select}
+    ensure(selected_concave == hard_bevel_indices, "Select CAD Bevel (CONCAVE) mismatch")
+
+    clear_edit_res = bpy.ops.hst.clear_cad_bevel_faces()
+    ensure("FINISHED" in clear_edit_res, "Clear CAD Bevel in Edit Mode failed")
+    bpy.ops.object.mode_set(mode="OBJECT")
+    sign_attr_hard = cyl_hard.data.attributes.get(const.CAD_BEVEL_SIGN_ATTR)
+    ensure(
+        all(sign_attr_hard.data[idx].value == 0 for idx in hard_bevel_indices),
+        "Edit Mode clear did not reset CADBevelSign to 0",
+    )
+
+    select_objects(cyl_hard, [cyl_hard])
+    clear_obj_res = bpy.ops.hst.clear_cad_bevel_faces()
+    ensure("FINISHED" in clear_obj_res, "Clear CAD Bevel in Object Mode failed")
+    ensure(
+        const.CAD_BEVEL_MASK_ATTR not in cyl_hard.data.attributes
+        and const.CAD_BEVEL_SIGN_ATTR not in cyl_hard.data.attributes,
+        "Object Mode clear did not remove CAD Bevel attributes",
+    )
+    result.add_detail(
+        f"3-seg soft main_max_g={main_soft_max_g:.4f}, 1-seg hard main_max_g={main_hard_max_g:.4f}"
+    )
+
+
+def test_cad_bevel_mask_concave_intersection_regression(
+    test_context: TestContext, result: TestCaseResult
+):
+    const = test_context.const
+    hst_funcs = test_context.addon.functions.hst_functions
+    common_funcs = test_context.addon.functions.common_functions
+    collection = make_collection("CADBevelConcaveCase")
+
+    common_funcs.import_node_group(const.PRESET_FILE_PATH, const.WEARMASK_NODE)
+    l_obj, concave_indices, convex_indices = _make_l_block_with_concave_and_convex_fillet(
+        "LBlockConcaveConvex", collection, segments=3
+    )
+
+    # Select BOTH concave and convex islands at once -> must classify each island independently
+    _select_mesh_faces_in_edit_mode(l_obj, concave_indices | convex_indices)
+    mark_res = bpy.ops.hst.mark_cad_bevel_faces(mode="AUTO", weight=1.0)
+    ensure("FINISHED" in mark_res, f"Mark CAD Bevel failed on LBlock: {mark_res}")
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    mask_attr = l_obj.data.attributes.get(const.CAD_BEVEL_MASK_ATTR)
+    sign_attr = l_obj.data.attributes.get(const.CAD_BEVEL_SIGN_ATTR)
+    ensure(mask_attr is not None and sign_attr is not None, "Missing CAD Bevel attributes on LBlock")
+
+    for idx in concave_indices:
+        ensure(
+            sign_attr.data[idx].value == -1 and abs(mask_attr.data[idx].value) < 1e-5,
+            f"Concave face {idx} misclassified: sign={sign_attr.data[idx].value}, mask={mask_attr.data[idx].value}",
+        )
+    for idx in convex_indices:
+        ensure(
+            sign_attr.data[idx].value == 1 and abs(mask_attr.data[idx].value - 1.0) < 1e-5,
+            f"Convex face {idx} misclassified: sign={sign_attr.data[idx].value}, mask={mask_attr.data[idx].value}",
+        )
+
+    hst_funcs.add_gn_wearmask_modifier(l_obj)
+    snap = _evaluate_wearmask_g_snapshot(l_obj, const)
+    snap_by_idx = {item["poly_index"]: item for item in snap}
+    concave_max_g = max(max(snap_by_idx[idx]["corner_gs"]) for idx in concave_indices)
+    convex_max_g = max(max(snap_by_idx[idx]["corner_gs"]) for idx in convex_indices)
+    ensure(concave_max_g < 1e-3, f"Concave fillet was not blacked out in WearMask G: {concave_max_g}")
+    ensure(convex_max_g > 0.99, f"Convex fillet did not output WearMask G=1.0: {convex_max_g}")
+
+    result.add_detail(
+        f"concave_faces={len(concave_indices)} max_g={concave_max_g:.4f}, "
+        f"convex_faces={len(convex_indices)} max_g={convex_max_g:.4f}"
+    )
+
+
+def test_cad_bevel_mask_mixed_hstbevel_pipeline_and_compat_regression(
+    test_context: TestContext, result: TestCaseResult
+):
+    const = test_context.const
+    collection = make_collection("CADBevelMixedCase")
+
+    # 1. Backward compatibility: legacy mesh without HST_CADBevelMask
+    legacy_cube = make_test_mesh("LegacyCube", collection, location=(4.0, 0.0, 0.0))
+    select_objects(legacy_cube, [legacy_cube])
+    bpy.ops.hst.hstbeveltransfernormal(bevel_width=0.1, bevel_segments=1)
+    proxy_res = bpy.ops.hst.hst_addtransvertcolorproxy()
+    ensure("FINISHED" in proxy_res, "Legacy proxy build failed")
+    ensure(
+        const.CAD_BEVEL_MASK_ATTR not in legacy_cube.data.attributes,
+        "Legacy mesh unexpectedly gained HST_CADBevelMask",
+    )
+    legacy_snap = _evaluate_wearmask_g_snapshot(legacy_cube, const)
+    legacy_bevel_gs = [max(item["corner_gs"]) for item in legacy_snap if item["face_weight"] <= 0]
+    legacy_main_gs = [max(item["corner_gs"]) for item in legacy_snap if item["face_weight"] > 0]
+    ensure(legacy_bevel_gs and max(legacy_bevel_gs) > 0.99, "Legacy HSTBevel WearMask G broken")
+    ensure(legacy_main_gs and max(legacy_main_gs) < 1e-3, "Legacy main faces polluted in WearMask G")
+
+    # 2. Mixed pipeline: CAD 3-seg top fillet + HSTBevel bottom sharp edges -> FixCADObj -> Bevel -> WearMask -> FBX
+    mixed_obj, top_fillet_indices = _make_cylinder_top_fillet_mesh(
+        "MixedCADBevelProp", collection, segments=3, vertices=24
+    )
+    _select_mesh_faces_in_edit_mode(mixed_obj, top_fillet_indices)
+    ensure("FINISHED" in bpy.ops.hst.mark_cad_bevel_faces(mode="AUTO", weight=1.0), "Mark CAD Bevel failed")
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    select_objects(mixed_obj, [mixed_obj])
+    fix_res = bpy.ops.hst.fixcadobj()
+    ensure("FINISHED" in fix_res, f"Fix CAD Obj failed: {fix_res}")
+
+    mask_after_fix = mixed_obj.data.attributes.get(const.CAD_BEVEL_MASK_ATTR)
+    ensure(mask_after_fix is not None, "HST_CADBevelMask lost after Fix CAD Obj")
+    positive_after_fix = sum(1 for item in mask_after_fix.data if item.value > 0.5)
+    ensure(
+        positive_after_fix == len(top_fillet_indices),
+        f"HST_CADBevelMask count changed after Fix CAD Obj: {positive_after_fix} != {len(top_fillet_indices)}",
+    )
+
+    select_objects(mixed_obj, [mixed_obj])
+    bevel_res = bpy.ops.hst.hstbeveltransfernormal(bevel_width=0.06, bevel_segments=1)
+    ensure("FINISHED" in bevel_res, f"Bevel & Transfer Normal failed: {bevel_res}")
+
+    select_objects(mixed_obj, [mixed_obj])
+    wm_res = bpy.ops.hst.hst_addtransvertcolorproxy()
+    ensure("FINISHED" in wm_res, f"Make Transfer Vertex Color Proxy failed: {wm_res}")
+
+    mixed_snap = _evaluate_wearmask_g_snapshot(mixed_obj, const)
+    # Top CAD fillet faces (z > 0.5 and cad_mask > 0.5)
+    cad_fillet_faces = [item for item in mixed_snap if item["cad_mask"] > 0.5]
+    # Bottom HSTBevel faces (z < -0.5 and face_weight <= 0 and cad_mask <= 0.5)
+    hst_bevel_faces = [
+        item
+        for item in mixed_snap
+        if item["cad_mask"] <= 0.5 and item["face_weight"] <= 0 and item["center_z"] < -0.5
+    ]
+    # Mid cylinder side main faces (-0.4 < z < 0.4 and cad_mask <= 0.5 and face_weight > 0)
+    main_side_faces = [
+        item
+        for item in mixed_snap
+        if item["cad_mask"] <= 0.5 and item["face_weight"] > 0 and abs(item["center_z"]) < 0.4
+    ]
+    ensure(cad_fillet_faces and max(max(f["corner_gs"]) for f in cad_fillet_faces) > 0.99, "Mixed CAD fillet missing in WearMask G")
+    ensure(hst_bevel_faces and max(max(f["corner_gs"]) for f in hst_bevel_faces) > 0.99, "Mixed HSTBevel missing in WearMask G")
+    ensure(main_side_faces, "No mid-side main faces found in mixed eval")
+    main_side_max_g = max(max(f["corner_gs"]) for f in main_side_faces)
+    ensure(main_side_max_g < 1e-3, f"Mixed pipeline bled onto main cylinder side faces: {main_side_max_g}")
+
+    # Export FBX smoke
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        fbx_path = Path(tmp_dir) / "mixed_cad_bevel.fbx"
+        select_objects(mixed_obj, [mixed_obj])
+        bpy.ops.export_scene.fbx(
+            filepath=str(fbx_path),
+            use_selection=True,
+            use_mesh_modifiers=True,
+        )
+        ensure(fbx_path.is_file() and fbx_path.stat().st_size > 0, "Mixed FBX export produced empty file")
+
+    result.add_detail(
+        f"cad_faces={len(cad_fillet_faces)}, hst_bevel_faces={len(hst_bevel_faces)}, main_side_max_g={main_side_max_g:.4f}"
+    )
+
+
+def test_cad_bevel_bridge_face_ids_restore_and_prefilter_regression(
+    test_context: TestContext, result: TestCaseResult
+):
+    const = test_context.const
+    collection = make_collection("CADBevelBridgeCase")
+
+    # Build a large L-block so fillet groups have small area ratio (< 0.06) relative to big main faces
+    l_obj, concave_indices, convex_indices = _make_l_block_with_concave_and_convex_fillet(
+        "PlasticityBridgePart", collection, segments=3
+    )
+    # Scale along Y so main faces are large enough relative to fillets, or adjust max_area_ratio explicitly.
+    # Assign deterministic Plasticity B-Rep face_ids:
+    # 101 = convex fillet group, 102 = concave fillet group, 200+ = each main face grouped by normal direction
+    poly_to_face_id = {}
+    for poly in l_obj.data.polygons:
+        if poly.index in convex_indices:
+            poly_to_face_id[poly.index] = 101
+        elif poly.index in concave_indices:
+            poly_to_face_id[poly.index] = 102
+        else:
+            n = poly.normal
+            if n.z > 0.7:
+                poly_to_face_id[poly.index] = 201 if poly.center.z > 1.0 else 202
+            elif n.z < -0.7:
+                poly_to_face_id[poly.index] = 203
+            elif n.x > 0.7:
+                poly_to_face_id[poly.index] = 204 if poly.center.x > 1.0 else 205
+            elif n.x < -0.7:
+                poly_to_face_id[poly.index] = 206
+            elif n.y > 0.7:
+                poly_to_face_id[poly.index] = 207
+            else:
+                poly_to_face_id[poly.index] = 208
+
+    _write_bridge_loop_groups(l_obj.data, poly_to_face_id)
+
+    # 1. Preselect candidate convex fillets (excludes big planar faces AND concave fillet 102)
+    select_objects(l_obj, [l_obj])
+    pre_res = bpy.ops.hst.preselect_plasticity_fillets(
+        min_curvature_angle=5.0,
+        max_area_ratio=0.35,
+        min_adjacent_groups=2,
+        convex_only=True,
+    )
+    ensure("FINISHED" in pre_res, f"Preselect Plasticity Fillets failed: {pre_res}")
+    bm = bmesh.from_edit_mesh(l_obj.data)
+    preselected = {f.index for f in bm.faces if f.select}
+    ensure(
+        preselected == convex_indices,
+        f"Auto Fillets selection mismatch: got {len(preselected)} faces, expected {len(convex_indices)}",
+    )
+
+    # 2. Mark selected convex fillet + manually add a fake missing face_id (999) into cache to test missing tolerance
+    mark_res = bpy.ops.hst.mark_cad_bevel_faces(mode="AUTO", weight=1.0)
+    ensure("FINISHED" in mark_res, f"Mark CAD Bevel failed: {mark_res}")
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    cache_raw = l_obj.get(const.CAD_BEVEL_FACE_IDS_PROP)
+    ensure(bool(cache_raw), "Object missing hst_cad_bevel_face_ids cache after mark")
+    cache_data = json.loads(cache_raw)
+    ensure("101" in cache_data, f"Expected face_id 101 in cache, got {cache_data}")
+
+    # Inject a stale face_id (999) and a force_concave face_id (102) into cache
+    cache_data["999"] = {"mode": "AUTO", "weight": 1.0}
+    cache_data["102"] = {"mode": "FORCE_CONCAVE", "weight": 1.0}
+    l_obj[const.CAD_BEVEL_FACE_IDS_PROP] = json.dumps(cache_data)
+
+    # 3. Simulate Bridge Refresh: replace mesh datablock with fresh mesh (no HST_CADBevel* attrs) & updated groups/face_ids
+    refreshed_mesh = l_obj.data.copy()
+    for attr_name in (const.CAD_BEVEL_MASK_ATTR, const.CAD_BEVEL_SIGN_ATTR):
+        attr = refreshed_mesh.attributes.get(attr_name)
+        if attr is not None:
+            refreshed_mesh.attributes.remove(attr)
+    _write_bridge_loop_groups(refreshed_mesh, poly_to_face_id)
+    l_obj.data = refreshed_mesh
+
+    select_objects(l_obj, [l_obj])
+    restore_res = bpy.ops.hst.restore_cad_bevel_from_bridge()
+    ensure("FINISHED" in restore_res, f"Restore CAD Bevel from Bridge failed: {restore_res}")
+
+    restored_mask = l_obj.data.attributes.get(const.CAD_BEVEL_MASK_ATTR)
+    restored_sign = l_obj.data.attributes.get(const.CAD_BEVEL_SIGN_ATTR)
+    ensure(restored_mask is not None and restored_sign is not None, "Restored attributes missing")
+    for idx in convex_indices:
+        ensure(
+            abs(restored_mask.data[idx].value - 1.0) < 1e-5 and restored_sign.data[idx].value == 1,
+            f"Convex face {idx} not restored properly",
+        )
+    for idx in concave_indices:
+        ensure(
+            abs(restored_mask.data[idx].value) < 1e-5 and restored_sign.data[idx].value == -1,
+            f"Concave face {idx} not restored properly",
+        )
+
+    # 4. Simulate topology mismatch (delete one face without updating mesh['groups']) -> Mark must still succeed safely
+    cached_before_mismatch = l_obj[const.CAD_BEVEL_FACE_IDS_PROP]
+    _select_mesh_faces_in_edit_mode(l_obj, {0})
+    bpy.ops.mesh.delete(type="FACE")
+    bm = bmesh.from_edit_mesh(l_obj.data)
+    bm.faces.ensure_lookup_table()
+    bm.faces[0].select = True
+    bm.select_flush_mode()
+    bmesh.update_edit_mesh(l_obj.data, loop_triangles=False, destructive=False)
+    mismatch_res = bpy.ops.hst.mark_cad_bevel_faces(mode="FORCE_CONVEX", weight=0.75)
+    ensure("FINISHED" in mismatch_res, f"Mark CAD Bevel failed on topology-mismatched mesh: {mismatch_res}")
+    bpy.ops.object.mode_set(mode="OBJECT")
+    ensure(
+        l_obj[const.CAD_BEVEL_FACE_IDS_PROP] == cached_before_mismatch,
+        "Topology-mismatched mark should preserve existing cache untouched",
+    )
+    result.add_detail(
+        f"preselected={len(preselected)}, restored_convex={len(convex_indices)}, restored_concave={len(concave_indices)}"
+    )
+
+
+def test_cad_bevel_ngon_refacet_workflow_regression(
+    test_context: TestContext, result: TestCaseResult
+):
+    const = test_context.const
+    cad_utils = test_context.addon.utils.cad_bevel_mask_utils
+    collection = make_collection("CADBevelNgonRefacetCase")
+
+    # Build L-block with Ngon caps + 3-seg convex & concave fillets
+    l_obj, concave_indices, convex_indices = _make_l_block_with_concave_and_convex_fillet(
+        "NgonRefacetPart", collection, segments=3
+    )
+
+    # Scenario A: Partial loop coverage (some loops unassigned, as can happen after Refacet to Ngons)
+    partial_poly_to_fid = {}
+    for poly in l_obj.data.polygons:
+        if poly.index in convex_indices:
+            partial_poly_to_fid[poly.index] = 301
+        elif poly.index in concave_indices:
+            partial_poly_to_fid[poly.index] = 302
+        elif poly.index != 0:  # Deliberately leave poly 0 unassigned (-1) so counts_total < len(loops)
+            partial_poly_to_fid[poly.index] = 400 + (poly.index % 4)
+
+    _write_bridge_loop_groups(l_obj.data, partial_poly_to_fid)
+    decoded = cad_utils.decode_bridge_face_ids(l_obj.data)
+    ensure(
+        decoded["status"] == "ok",
+        f"Partial-coverage Ngon groups should decode cleanly, got {decoded}",
+    )
+    ensure(
+        set(decoded["face_id_to_polys"].get(301, [])) == convex_indices
+        and set(decoded["face_id_to_polys"].get(302, [])) == concave_indices,
+        "Decoded Ngon face_ids did not match convex/concave fillet faces",
+    )
+
+    # Scenario B: Click 1 Ngon face -> Expand Face ID -> full fillet selected
+    single_convex_face = min(convex_indices)
+    _select_mesh_faces_in_edit_mode(l_obj, {single_convex_face})
+    exp_res = bpy.ops.hst.expand_plasticity_face_id()
+    ensure("FINISHED" in exp_res, f"Expand Face ID failed: {exp_res}")
+    bm = bmesh.from_edit_mesh(l_obj.data)
+    expanded_selected = {f.index for f in bm.faces if f.select}
+    ensure(
+        expanded_selected == convex_indices,
+        f"Expand Face ID mismatch: got {len(expanded_selected)}, expected {len(convex_indices)}",
+    )
+
+    # Mark with expand_by_face_id=False on a single face -> only 1 face marked
+    single_concave_face = min(concave_indices)
+    _select_mesh_faces_in_edit_mode(l_obj, {single_concave_face})
+    mark_single = bpy.ops.hst.mark_cad_bevel_faces(
+        mode="FORCE_CONCAVE", expand_by_face_id=False
+    )
+    ensure("FINISHED" in mark_single, "Single-face mark (expand_by_face_id=False) failed")
+    bm = bmesh.from_edit_mesh(l_obj.data)
+    sign_layer = bm.faces.layers.int.get(const.CAD_BEVEL_SIGN_ATTR)
+    marked_concave_single = {f.index for f in bm.faces if f[sign_layer] == -1}
+    ensure(
+        marked_concave_single == {single_concave_face},
+        f"expand_by_face_id=False unexpectedly expanded: {marked_concave_single}",
+    )
+
+    # Mark with default expand_by_face_id=True on 1 face each of convex & concave -> both full fillets marked & selected
+    _select_mesh_faces_in_edit_mode(l_obj, {single_convex_face, single_concave_face})
+    mark_expand = bpy.ops.hst.mark_cad_bevel_faces(mode="AUTO", weight=1.0, expand_by_face_id=True)
+    ensure("FINISHED" in mark_expand, f"Mark with auto expand failed: {mark_expand}")
+    bm = bmesh.from_edit_mesh(l_obj.data)
+    selected_after_mark = {f.index for f in bm.faces if f.select}
+    ensure(
+        selected_after_mark == (convex_indices | concave_indices),
+        "Mark(expand_by_face_id=True) did not expand viewport selection to full B-Rep faces",
+    )
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    # Scenario C: Simulate Plasticity Bridge Refacet -> Ngon (mesh.clear_geometry() wipes mesh attributes)
+    saved_verts = [tuple(v.co) for v in l_obj.data.vertices]
+    saved_faces = [tuple(p.vertices) for p in l_obj.data.polygons]
+
+    def simulate_bridge_refacet_ngons():
+        l_obj.data.clear_geometry()
+        for attr_name in (const.CAD_BEVEL_MASK_ATTR, const.CAD_BEVEL_SIGN_ATTR):
+            attr = l_obj.data.attributes.get(attr_name)
+            if attr is not None:
+                l_obj.data.attributes.remove(attr)
+        l_obj.data.from_pydata(saved_verts, [], saved_faces)
+        l_obj.data.update()
+        _write_bridge_loop_groups(l_obj.data, partial_poly_to_fid)
+
+    simulate_bridge_refacet_ngons()
+    ensure(
+        const.CAD_BEVEL_MASK_ATTR not in l_obj.data.attributes
+        and const.CAD_BEVEL_SIGN_ATTR not in l_obj.data.attributes,
+        "Simulated Refacet did not clear CAD Bevel mesh attributes",
+    )
+
+    # Without clicking Restore manually, default Select CAD Bevel (ALL) must auto-restore & select both islands
+    select_objects(l_obj, [l_obj])
+    sel_default_res = bpy.ops.hst.select_cad_bevel_faces()
+    ensure("FINISHED" in sel_default_res, f"Default Select CAD Bevel failed after Refacet: {sel_default_res}")
+    bm = bmesh.from_edit_mesh(l_obj.data)
+    selected_after_refacet = {f.index for f in bm.faces if f.select}
+    ensure(
+        selected_after_refacet == (convex_indices | concave_indices),
+        f"Auto-restore + default Select(ALL) mismatch: got {len(selected_after_refacet)}, expected {len(convex_indices | concave_indices)}",
+    )
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    mask_attr = l_obj.data.attributes.get(const.CAD_BEVEL_MASK_ATTR)
+    sign_attr = l_obj.data.attributes.get(const.CAD_BEVEL_SIGN_ATTR)
+    ensure(mask_attr is not None and sign_attr is not None, "Auto-restore did not write CAD Bevel attributes")
+    for idx in convex_indices:
+        ensure(
+            abs(mask_attr.data[idx].value - 1.0) < 1e-5 and sign_attr.data[idx].value == 1,
+            f"Auto-restored convex face {idx} wrong value",
+        )
+    for idx in concave_indices:
+        ensure(
+            abs(mask_attr.data[idx].value) < 1e-5 and sign_attr.data[idx].value == -1,
+            f"Auto-restored concave face {idx} wrong value",
+        )
+
+    # Second Refacet followed directly by Make Transfer Vertex Color Proxy -> must also auto-restore into 00_WearMask
+    simulate_bridge_refacet_ngons()
+    select_objects(l_obj, [l_obj])
+    proxy_res = bpy.ops.hst.hst_addtransvertcolorproxy()
+    ensure("FINISHED" in proxy_res, f"Make Transfer Vertex Color Proxy failed after Refacet: {proxy_res}")
+    snap = _evaluate_wearmask_g_snapshot(l_obj, const)
+    convex_eval_gs = [max(item["corner_gs"]) for item in snap if item["cad_mask"] > 0.5]
+    ensure(convex_eval_gs and max(convex_eval_gs) > 0.99, "Auto-restored convex fillet missing in 00_WearMask G")
+    mask_after_proxy = l_obj.data.attributes.get(const.CAD_BEVEL_MASK_ATTR)
+    sign_after_proxy = l_obj.data.attributes.get(const.CAD_BEVEL_SIGN_ATTR)
+    ensure(
+        mask_after_proxy is not None and sign_after_proxy is not None,
+        "prep_wearmask_objects did not auto-restore CAD Bevel attributes",
+    )
+    for idx in concave_indices:
+        ensure(
+            sign_after_proxy.data[idx].value == -1 and abs(mask_after_proxy.data[idx].value) < 1e-5,
+            f"Concave face {idx} should remain 0 after WearMask auto-restore",
+        )
+
+    result.add_detail(
+        f"expanded={len(expanded_selected)}, auto_restored_selected={len(selected_after_refacet)}"
+    )
+
+
 def main():
     requested_case_names = {
         case_name.strip()
@@ -14725,6 +15644,14 @@ def main():
     context.run_case("pick_swatch_object_mode_smoke", test_pick_swatch_object_mode_smoke)
     context.run_case("pick_swatch_active_cell_reliability_regression", test_pick_swatch_active_cell_reliability_regression)
     context.run_case("pick_swatch_edit_mode_selected_faces_regression", test_pick_swatch_edit_mode_selected_faces_regression)
+    context.run_case(
+        "set_base_uv_texel_density_unit_scale_and_fbx_regression",
+        test_set_base_uv_texel_density_unit_scale_and_fbx_regression,
+    )
+    context.run_case(
+        "set_base_uv_texel_density_empty_and_zero_uv_regression",
+        test_set_base_uv_texel_density_empty_and_zero_uv_regression,
+    )
     context.run_case("quickweight_smoke", test_quickweight_smoke)
     context.run_case("set_bake_collection_smoke", test_set_bake_collection_smoke)
     context.run_case("decal_mode_property_smoke", test_decal_mode_property_smoke)
@@ -15069,6 +15996,26 @@ def main():
     context.run_case(
         "feature_chamfer_multi_object_failure_rolls_back_whole_batch",
         test_feature_chamfer_multi_object_failure_rolls_back_whole_batch,
+    )
+    context.run_case(
+        "cad_bevel_mask_soft_and_hard_fallback_regression",
+        test_cad_bevel_mask_soft_and_hard_fallback_regression,
+    )
+    context.run_case(
+        "cad_bevel_mask_concave_intersection_regression",
+        test_cad_bevel_mask_concave_intersection_regression,
+    )
+    context.run_case(
+        "cad_bevel_mask_mixed_hstbevel_pipeline_and_compat_regression",
+        test_cad_bevel_mask_mixed_hstbevel_pipeline_and_compat_regression,
+    )
+    context.run_case(
+        "cad_bevel_bridge_face_ids_restore_and_prefilter_regression",
+        test_cad_bevel_bridge_face_ids_restore_and_prefilter_regression,
+    )
+    context.run_case(
+        "cad_bevel_ngon_refacet_workflow_regression",
+        test_cad_bevel_ngon_refacet_workflow_regression,
     )
 
     summary = {
